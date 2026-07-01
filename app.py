@@ -2,6 +2,7 @@ import io
 import os
 import math
 import gc
+import re
 from typing import List, Tuple
 
 import cv2
@@ -14,13 +15,71 @@ app = Flask(__name__)
 Image.MAX_IMAGE_PIXELS = None
 
 SERVICE = "midstudio-mockup-render"
-VERSION = 21
+VERSION = 22
 
 
 def _download_image(url: str, timeout: int = 120) -> Image.Image:
-    r = requests.get(url, timeout=timeout)
-    r.raise_for_status()
-    return Image.open(io.BytesIO(r.content)).convert("RGBA")
+    """Download image robustly.
+
+    ImgBB direct URLs can sometimes return 404/HTML to server-side requests even
+    when they open in a browser. This function:
+    1) sends browser-like headers;
+    2) if a direct i.ibb.co URL fails, tries the corresponding ibb.co page;
+    3) extracts og:image/twitter:image from that page and retries.
+    """
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/125.0 Safari/537.36",
+        "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        "Referer": "https://ibb.co/",
+    }
+
+    def _open_response(resp: requests.Response) -> Image.Image:
+        resp.raise_for_status()
+        return Image.open(io.BytesIO(resp.content)).convert("RGBA")
+
+    try:
+        r = requests.get(url, timeout=timeout, headers=headers, allow_redirects=True)
+        return _open_response(r)
+    except Exception as first_error:
+        # Try to recover ImgBB direct links by opening the public page and reading og:image.
+        m = re.search(r"https?://i\.ibb\.co/([^/]+)/", url)
+        if not m:
+            raise first_error
+
+        page_url = f"https://ibb.co/{m.group(1)}"
+        try:
+            page = requests.get(
+                page_url,
+                timeout=timeout,
+                headers={
+                    "User-Agent": headers["User-Agent"],
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                },
+                allow_redirects=True,
+            )
+            page.raise_for_status()
+            html = page.text
+
+            candidates = []
+            for pattern in [
+                r'<meta[^>]+property=["\\']og:image["\\'][^>]+content=["\\']([^"\\']+)["\\']',
+                r'<meta[^>]+name=["\\']twitter:image["\\'][^>]+content=["\\']([^"\\']+)["\\']',
+                r'<link[^>]+rel=["\\']image_src["\\'][^>]+href=["\\']([^"\\']+)["\\']',
+            ]:
+                candidates.extend(re.findall(pattern, html, flags=re.I))
+
+            for candidate in candidates:
+                candidate = candidate.replace("&amp;", "&")
+                try:
+                    rr = requests.get(candidate, timeout=timeout, headers=headers, allow_redirects=True)
+                    return _open_response(rr)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        raise first_error
 
 
 def _as_bool(v, default=False) -> bool:
