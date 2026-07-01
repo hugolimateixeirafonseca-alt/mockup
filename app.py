@@ -1,173 +1,290 @@
-"""
-MidStudio — Mockup Render Service
-----------------------------------
-Aplica um design numa imagem base (foto de produto) com:
-  - perspetiva (4 cantos da zona de impressao)
-  - displacement automatico (vincos extraidos da luminancia da base)
-  - shading automatico (sombras/luzes dos vincos, relativas a media da zona)
-
-Sem Photoshop, sem PSD, sem SaaS. Deterministico e reutilizavel.
-Mesmo padrao do padel-alpha-clean: devolve {"url": "..."} via ImgBB.
-
-Deploy no Render:
-  Build:  pip install -r requirements.txt
-  Start:  gunicorn app:app --bind 0.0.0.0:$PORT --timeout 120
-"""
-
+import io
 import os
-import base64
+import math
+import gc
+from typing import List, Tuple
 
 import cv2
 import numpy as np
 import requests
-from flask import Flask, request, jsonify
+from PIL import Image, ImageOps
+from flask import Flask, request, jsonify, send_file
 
 app = Flask(__name__)
+Image.MAX_IMAGE_PIXELS = None
 
-# ImgBB (MidStudio). Podes sobrepor via env var IMGBB_KEY no Render.
-IMGBB_KEY = os.environ.get("IMGBB_KEY", "d0dc19efdaceb9407d7883ad808009f5")
+SERVICE = "midstudio-mockup-render"
+VERSION = 21
 
 
-# --------------------------------------------------------------------------- #
-# Helpers
-# --------------------------------------------------------------------------- #
-def fetch_image(url, flags=cv2.IMREAD_UNCHANGED):
-    r = requests.get(url, timeout=45)
+def _download_image(url: str, timeout: int = 120) -> Image.Image:
+    r = requests.get(url, timeout=timeout)
     r.raise_for_status()
-    arr = np.frombuffer(r.content, np.uint8)
-    img = cv2.imdecode(arr, flags)
-    if img is None:
-        raise ValueError(f"Nao consegui descodificar imagem: {url}")
-    return img
+    return Image.open(io.BytesIO(r.content)).convert("RGBA")
 
 
-def ensure_bgra(img):
-    if img.ndim == 2:
-        return cv2.cvtColor(img, cv2.COLOR_GRAY2BGRA)
-    if img.shape[2] == 3:
-        return cv2.cvtColor(img, cv2.COLOR_BGR2BGRA)
-    return img
+def _as_bool(v, default=False) -> bool:
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    return str(v).strip().lower() in {"1", "true", "yes", "y", "sim"}
 
 
-def upload_imgbb(bgr):
-    ok, buf = cv2.imencode(".png", bgr)
-    if not ok:
-        raise RuntimeError("Falha a codificar PNG")
-    b64 = base64.b64encode(buf.tobytes()).decode()
-    resp = requests.post(
-        "https://api.imgbb.com/1/upload",
-        data={"key": IMGBB_KEY, "image": b64},
-        timeout=90,
-    )
-    resp.raise_for_status()
-    return resp.json()["data"]["url"]
+def _normalize_corners(corners, width: int, height: int, normalized: bool = False) -> np.ndarray:
+    if not isinstance(corners, list) or len(corners) != 4:
+        raise ValueError("corners must be a list of 4 points in TL,TR,BR,BL order")
+    pts = np.array(corners, dtype=np.float32)
+    if pts.shape != (4, 2):
+        raise ValueError("corners must be [[x,y],[x,y],[x,y],[x,y]]")
+    if normalized:
+        pts[:, 0] *= float(width)
+        pts[:, 1] *= float(height)
+    return pts
 
 
-# --------------------------------------------------------------------------- #
-# Core render
-# --------------------------------------------------------------------------- #
-def render_mockup(base, design, corners, p):
+def _quad_size(corners: np.ndarray) -> Tuple[int, int]:
+    tl, tr, br, bl = corners
+    w_top = np.linalg.norm(tr - tl)
+    w_bottom = np.linalg.norm(br - bl)
+    h_left = np.linalg.norm(bl - tl)
+    h_right = np.linalg.norm(br - tr)
+    w = max(1, int(round((w_top + w_bottom) / 2)))
+    h = max(1, int(round((h_left + h_right) / 2)))
+    return w, h
+
+
+def _alpha_bbox(rgba: np.ndarray, threshold: int = 8):
+    alpha = rgba[:, :, 3]
+    ys, xs = np.where(alpha > threshold)
+    if len(xs) == 0 or len(ys) == 0:
+        return None
+    return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+
+
+def _prepare_design(design: Image.Image, target_w: int, target_h: int, padding: float = 0.06) -> np.ndarray:
+    """Crop the real artwork and place it on a transparent canvas matching the print area.
+
+    This avoids huge transparent margins making the artwork tiny while still preserving
+    aspect ratio and giving a small safety margin inside the calibrated print area.
     """
-    base    : BGR uint8  (foto do produto)
-    design  : BGRA/BGR uint8 (o teu design; alpha respeitado se existir)
-    corners : [[x,y] x4]  ordem TL, TR, BR, BL  (pixeis da base)
-    p       : dict de parametros
-    """
-    H, W = base.shape[:2]
-    base_bgr = base[:, :, :3].astype(np.float32)
+    design = design.convert("RGBA")
+    arr = np.array(design)
+    bbox = _alpha_bbox(arr, threshold=8)
+    if bbox:
+        x0, y0, x1, y1 = bbox
+        design = design.crop((x0, y0, x1, y1))
+    # Fit inside target canvas with controlled padding.
+    safe_w = max(1, int(round(target_w * (1 - 2 * padding))))
+    safe_h = max(1, int(round(target_h * (1 - 2 * padding))))
+    dw, dh = design.size
+    if dw <= 0 or dh <= 0:
+        raise ValueError("design image is empty")
+    scale = min(safe_w / dw, safe_h / dh)
+    nw, nh = max(1, int(round(dw * scale))), max(1, int(round(dh * scale)))
+    design = design.resize((nw, nh), Image.LANCZOS)
+    canvas = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+    canvas.alpha_composite(design, ((target_w - nw) // 2, (target_h - nh) // 2))
+    return np.array(canvas)
 
-    # 1) Perspetiva: coloca o design no quadrilatero definido pelos cantos
-    dh, dw = design.shape[:2]
-    src = np.float32([[0, 0], [dw, 0], [dw, dh], [0, dh]])
-    dst = np.float32(corners)
-    M = cv2.getPerspectiveTransform(src, dst)
 
-    d_rgba = ensure_bgra(design).astype(np.float32)
+def _warp_design(design_rgba: np.ndarray, base_shape, corners: np.ndarray) -> np.ndarray:
+    h, w = design_rgba.shape[:2]
+    src = np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], dtype=np.float32)
+    M = cv2.getPerspectiveTransform(src, corners.astype(np.float32))
+    H, W = base_shape[:2]
     warped = cv2.warpPerspective(
-        d_rgba, M, (W, H),
+        design_rgba,
+        M,
+        (W, H),
         flags=cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=(0, 0, 0, 0),
     )
-    design_rgb = warped[:, :, :3]
-    design_a = warped[:, :, 3] / 255.0  # mascara 0..1
-
-    # 2) Displacement: mapa derivado da luminancia da base (os vincos)
-    gray = cv2.cvtColor(base[:, :, :3], cv2.COLOR_BGR2GRAY).astype(np.float32)
-    blur = int(p["disp_blur"])
-    gray_b = cv2.GaussianBlur(gray, (blur * 2 + 1, blur * 2 + 1), 0) if blur > 0 else gray
-
-    norm = (gray_b / 255.0) - 0.5          # -0.5..0.5
-    shift = (norm * float(p["disp_strength"])).astype(np.float32)
-
-    gx, gy = np.meshgrid(np.arange(W), np.arange(H))
-    map_x = (gx + shift).astype(np.float32)
-    map_y = (gy + shift).astype(np.float32)
-
-    design_rgb = cv2.remap(design_rgb, map_x, map_y,
-                           cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-    design_a = cv2.remap(design_a, map_x, map_y,
-                         cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-
-    # 3) Shading: luz/sombra dos vincos, RELATIVA a media da zona de impressao
-    #    (preserva as cores do design, so aplica variacao dos vincos)
-    mask_bool = design_a > 0.01
-    mean_lum = (gray[mask_bool].mean() / 255.0) if mask_bool.any() else 0.5
-    mean_lum = max(mean_lum, 1e-3)
-
-    rel = (gray / 255.0) / mean_lum
-    rel = 1.0 + (rel - 1.0) * float(p["light_strength"])
-    rel = np.clip(rel, float(p["light_floor"]), float(p["light_ceil"]))[:, :, None]
-
-    shaded = np.clip((design_rgb / 255.0) * rel, 0, 1) * 255.0
-
-    # 4) Composite sobre a base
-    alpha = (design_a * float(p["design_opacity"]))[:, :, None]
-    out = base_bgr * (1 - alpha) + shaded * alpha
-    return np.clip(out, 0, 255).astype(np.uint8)
+    return warped
 
 
-# --------------------------------------------------------------------------- #
-# Endpoints
-# --------------------------------------------------------------------------- #
-@app.route("/", methods=["GET"])
+def _print_mask(base_shape, corners: np.ndarray) -> np.ndarray:
+    H, W = base_shape[:2]
+    mask = np.zeros((H, W), dtype=np.uint8)
+    cv2.fillConvexPoly(mask, corners.astype(np.int32), 255)
+    return mask
+
+
+def _apply_displacement(warped_rgba: np.ndarray, base_rgb: np.ndarray, mask: np.ndarray, disp_blur: int, disp_strength: float) -> np.ndarray:
+    if disp_strength <= 0:
+        return warped_rgba
+    blur = max(1, int(disp_blur))
+    if blur % 2 == 0:
+        blur += 1
+
+    gray = cv2.cvtColor(base_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+    gray = cv2.GaussianBlur(gray, (blur, blur), 0)
+
+    # Gradients from fabric light field create a subtle fold-following shift.
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    H, W = gray.shape
+    grid_x, grid_y = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
+    map_x = grid_x + gx * float(disp_strength)
+    map_y = grid_y + gy * float(disp_strength)
+
+    out = cv2.remap(warped_rgba, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_TRANSPARENT)
+    out[:, :, 3] = np.where(mask > 0, out[:, :, 3], 0).astype(np.uint8)
+    return out
+
+
+def _apply_shading(warped_rgba: np.ndarray, base_rgb: np.ndarray, mask: np.ndarray, light_strength: float, light_floor: float, light_ceil: float) -> np.ndarray:
+    if light_strength <= 0:
+        return warped_rgba
+    out = warped_rgba.astype(np.float32)
+    gray = cv2.cvtColor(base_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+    region = gray[mask > 0]
+    mean = float(region.mean()) if region.size else float(gray.mean())
+    mean = max(mean, 1e-3)
+    rel = gray / mean
+    rel = 1.0 + (rel - 1.0) * float(light_strength)
+    rel = np.clip(rel, float(light_floor), float(light_ceil))
+    out[:, :, :3] *= rel[:, :, None]
+    out[:, :, :3] = np.clip(out[:, :, :3], 0, 255)
+    return out.astype(np.uint8)
+
+
+def render_mockup(base_img: Image.Image, design_img: Image.Image, corners: np.ndarray, *,
+                  disp_blur=7, disp_strength=12, light_strength=0.45,
+                  light_floor=0.65, light_ceil=1.4, design_opacity=1.0,
+                  design_padding=0.06) -> np.ndarray:
+    base_rgba = np.array(base_img.convert("RGBA"))
+    base_rgb = base_rgba[:, :, :3]
+    print_w, print_h = _quad_size(corners)
+    design_rgba = _prepare_design(design_img, print_w, print_h, padding=float(design_padding))
+    if design_opacity < 1.0:
+        design_rgba[:, :, 3] = np.clip(design_rgba[:, :, 3].astype(np.float32) * float(design_opacity), 0, 255).astype(np.uint8)
+
+    warped = _warp_design(design_rgba, base_rgba.shape, corners)
+    mask = _print_mask(base_rgba.shape, corners)
+    warped = _apply_displacement(warped, base_rgb, mask, int(disp_blur), float(disp_strength))
+    warped = _apply_shading(warped, base_rgb, mask, float(light_strength), float(light_floor), float(light_ceil))
+
+    alpha = (warped[:, :, 3].astype(np.float32) / 255.0)[:, :, None]
+    out_rgb = base_rgb.astype(np.float32) * (1 - alpha) + warped[:, :, :3].astype(np.float32) * alpha
+    out = np.clip(out_rgb, 0, 255).astype(np.uint8)
+    return out
+
+
+def crop_print_area(out, corners, pad=0.35, square=True):
+    """Recorta o composto para a zona de impressao, com margem de contexto."""
+    H, W = out.shape[:2]
+    xs = [c[0] for c in corners]
+    ys = [c[1] for c in corners]
+    x0, x1 = min(xs), max(xs)
+    y0, y1 = min(ys), max(ys)
+    bw, bh = x1 - x0, y1 - y0
+    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    if square:
+        half = max(bw, bh) * (1 + 2 * pad) / 2.0
+        hx = hy = half
+    else:
+        hx = bw * (1 + 2 * pad) / 2.0
+        hy = bh * (1 + 2 * pad) / 2.0
+    X0, X1 = int(round(cx - hx)), int(round(cx + hx))
+    Y0, Y1 = int(round(cy - hy)), int(round(cy + hy))
+    if X0 < 0:
+        X1 -= X0
+        X0 = 0
+    if Y0 < 0:
+        Y1 -= Y0
+        Y0 = 0
+    if X1 > W:
+        X0 -= (X1 - W)
+        X1 = W
+    if Y1 > H:
+        Y0 -= (Y1 - H)
+        Y1 = H
+    X0, Y0 = max(0, X0), max(0, Y0)
+    return out[Y0:Y1, X0:X1]
+
+
+def _encode_jpeg(arr: np.ndarray, quality: int = 92) -> io.BytesIO:
+    img = Image.fromarray(arr, mode="RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=int(quality), optimize=True)
+    buf.seek(0)
+    return buf
+
+
+def _upload_imgbb(buf: io.BytesIO, key: str) -> str:
+    buf.seek(0)
+    r = requests.post(
+        "https://api.imgbb.com/1/upload",
+        data={"key": key},
+        files={"image": ("mockup.jpg", buf, "image/jpeg")},
+        timeout=120,
+    )
+    r.raise_for_status()
+    return r.json()["data"]["url"]
+
+
+@app.get("/")
 def health():
-    return jsonify({"status": "ok", "service": "midstudio-mockup-render"})
+    return jsonify({"status": "ok", "service": SERVICE, "ver": VERSION})
 
 
-@app.route("/render", methods=["POST"])
+@app.post("/render")
 def render_endpoint():
+    data = request.get_json(force=True, silent=True) or {}
     try:
-        data = request.get_json(force=True)
+        base_url = data.get("base_image_url")
+        design_url = data.get("design_url")
+        if not base_url or not design_url:
+            return jsonify({"error": "faltam base_image_url e/ou design_url"}), 400
 
-        base = fetch_image(data["base_image_url"], cv2.IMREAD_COLOR)
-        design = fetch_image(data["design_url"], cv2.IMREAD_UNCHANGED)
+        base_img = _download_image(base_url)
+        design_img = _download_image(design_url)
+        corners = _normalize_corners(data.get("corners"), base_img.width, base_img.height, _as_bool(data.get("normalized"), False))
 
-        H, W = base.shape[:2]
-        corners = data["corners"]
-        if data.get("normalized"):                       # cantos em 0..1
-            corners = [[c[0] * W, c[1] * H] for c in corners]
+        out = render_mockup(
+            base_img,
+            design_img,
+            corners,
+            disp_blur=int(data.get("disp_blur", 7)),
+            disp_strength=float(data.get("disp_strength", 12)),
+            light_strength=float(data.get("light_strength", 0.45)),
+            light_floor=float(data.get("light_floor", 0.65)),
+            light_ceil=float(data.get("light_ceil", 1.4)),
+            design_opacity=float(data.get("design_opacity", 1.0)),
+            design_padding=float(data.get("design_padding", 0.06)),
+        )
 
-        p = {
-            "disp_strength":  data.get("disp_strength", 12),   # px de deslocamento
-            "disp_blur":      data.get("disp_blur", 3),        # suavizacao do mapa
-            "light_strength": data.get("light_strength", 0.7), # intensidade do shading
-            "light_floor":    data.get("light_floor", 0.5),    # sombra maxima
-            "light_ceil":     data.get("light_ceil", 1.6),     # brilho maximo
-            "design_opacity": data.get("design_opacity", 1.0),
-        }
+        if data.get("crop") == "print_area":
+            out = crop_print_area(
+                out,
+                corners,
+                pad=float(data.get("crop_pad", 0.35)),
+                square=_as_bool(data.get("crop_square"), True),
+            )
 
-        out = render_mockup(base, design, corners, p)
+        quality = int(data.get("jpeg_quality", 92))
+        buf = _encode_jpeg(out, quality=quality)
 
-        if data.get("return_base64"):
-            ok, buf = cv2.imencode(".png", out)
-            return jsonify({"image_base64": base64.b64encode(buf.tobytes()).decode()})
+        if _as_bool(data.get("return_image"), False):
+            return send_file(buf, mimetype="image/jpeg", as_attachment=False, download_name="mockup.jpg")
 
-        return jsonify({"url": upload_imgbb(out)})
+        imgbb_key = data.get("imgbb_key") or os.getenv("IMGBB_KEY")
+        if not imgbb_key:
+            return jsonify({"error": "return_image=false exige imgbb_key ou env IMGBB_KEY"}), 400
+        url = _upload_imgbb(buf, imgbb_key)
+        return jsonify({"url": url})
 
+    except requests.HTTPError as e:
+        return jsonify({"error": f"download/upload falhou: {e}"}), 502
     except Exception as e:
-        return jsonify({"error": str(e)}), 400
+        return jsonify({"error": str(e)}), 500
+    finally:
+        gc.collect()
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
