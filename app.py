@@ -15,7 +15,7 @@ app = Flask(__name__)
 Image.MAX_IMAGE_PIXELS = None
 
 SERVICE = "midstudio-mockup-render"
-VERSION = 22
+VERSION = 23
 
 
 def _download_image(url: str, timeout: int = 120) -> Image.Image:
@@ -63,9 +63,9 @@ def _download_image(url: str, timeout: int = 120) -> Image.Image:
 
             candidates = []
             for pattern in [
-                r'<meta[^>]+property=["\\']og:image["\\'][^>]+content=["\\']([^"\\']+)["\\']',
-                r'<meta[^>]+name=["\\']twitter:image["\\'][^>]+content=["\\']([^"\\']+)["\\']',
-                r'<link[^>]+rel=["\\']image_src["\\'][^>]+href=["\\']([^"\\']+)["\\']',
+                r"""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""",
+                r"""<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']""",
+                r"""<link[^>]+rel=["']image_src["'][^>]+href=["']([^"']+)["']""",
             ]:
                 candidates.extend(re.findall(pattern, html, flags=re.I))
 
